@@ -23,12 +23,20 @@ pub fn decrypt_aes_rounds(data: &[u8], key: &[u8; 32], rounds: u32) -> Vec<u8> {
 }
 
 pub fn encrypt_aes(data: &[u8], key: &[u8; 32]) -> Vec<u8> {
+    encrypt_aes_rounds(data, key, 1)
+}
+
+/// AES-256 ECB encryption with configurable round count.
+/// GTA V uses 1 round; GTA IV uses 16 rounds.
+pub fn encrypt_aes_rounds(data: &[u8], key: &[u8; 32], rounds: u32) -> Vec<u8> {
     let cipher = Aes256::new(GenericArray::from_slice(key));
     let mut buf = data.to_vec();
     let block_count = buf.len() / 16;
     for i in 0..block_count {
         let block = GenericArray::from_mut_slice(&mut buf[i * 16..(i + 1) * 16]);
-        cipher.encrypt_block(block);
+        for _ in 0..rounds {
+            cipher.encrypt_block(block);
+        }
     }
     buf
 }

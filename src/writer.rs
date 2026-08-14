@@ -6,7 +6,7 @@ use crate::archive::{
     RpfEncryption, RpfVersion,
     IMG2_MAGIC, IMG3_MAGIC, RPF0_MAGIC, RPF2_MAGIC, RPF3_MAGIC, RPF4_MAGIC, RPF6_MAGIC, RPF7_MAGIC, RSC7_MAGIC,
 };
-use crate::crypto::{encrypt_aes, GtaKeys};
+use crate::crypto::{encrypt_aes, encrypt_aes_rounds, GtaKeys};
 
 // ─── Internal tree nodes ──────────────────────────────────────────────────────
 
@@ -121,7 +121,7 @@ impl RpfBuilder {
             RpfVersion::V0   => self.build_v0(),
             RpfVersion::V2
             | RpfVersion::V3
-            | RpfVersion::V4 => self.build_v2(),
+            | RpfVersion::V4 => self.build_v2(keys),
             RpfVersion::V6   => self.build_v6(),
             RpfVersion::Img2 => self.build_img2(),
             RpfVersion::Img3 => self.build_img3(),
@@ -329,7 +329,7 @@ impl RpfBuilder {
 
     // ─── RPF2 / RPF3 / RPF4 ──────────────────────────────────────────────────
 
-    fn build_v2(self) -> Result<Vec<u8>> {
+    fn build_v2(self, keys: Option<&GtaKeys>) -> Result<Vec<u8>> {
         let magic = match self.version {
             RpfVersion::V3 => RPF3_MAGIC,
             RpfVersion::V4 => RPF4_MAGIC,
@@ -350,7 +350,7 @@ impl RpfBuilder {
         let entries_size = entry_count * 16;
 
         // Names table (V3 uses hashes only → no name strings needed)
-        let (names_buf, name_offsets) = if use_hashes {
+        let (mut names_buf, name_offsets) = if use_hashes {
             (Vec::new(), vec![0u32; entry_count])
         } else {
             let (buf, offsets) = build_sequential_names(&flat);
@@ -431,15 +431,28 @@ impl RpfBuilder {
         }
 
         // Assemble
-        // Header: Magic(4) + HeaderSize(4) + EntryCount(4) + unused(4) + HeaderDecryptionTag(4=0) + FileDecryptionTag(4=0)
+        // Header: Magic(4) + HeaderSize(4) + EntryCount(4) + unused(4) + HeaderDecryptionTag(4) + FileDecryptionTag(4)
+        let iv_key = keys.and_then(|k| k.iv_aes_key.as_ref());
+        let encrypt = self.encryption == RpfEncryption::Aes && iv_key.is_some();
+        let encryption_tag: u32 = if encrypt { 0xFFFFFFFF } else { 0 };
+
         let mut out = Vec::new();
         out.extend_from_slice(&magic.to_le_bytes());
         out.extend_from_slice(&(padded_header_size as u32).to_le_bytes());
         out.extend_from_slice(&(entry_count as u32).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // unused
-        out.extend_from_slice(&0u32.to_le_bytes()); // HeaderDecryptionTag = 0 (unencrypted)
-        out.extend_from_slice(&0u32.to_le_bytes()); // FileDecryptionTag = 0
+        out.extend_from_slice(&encryption_tag.to_le_bytes()); // HeaderDecryptionTag
+        out.extend_from_slice(&encryption_tag.to_le_bytes()); // FileDecryptionTag
         out.resize(0x800, 0);
+
+        // Encrypt TOC if AES encryption requested
+        if encrypt {
+            let key = iv_key.unwrap();
+            entries_buf = encrypt_aes_rounds(&entries_buf, key, 16);
+            if !names_buf.is_empty() {
+                names_buf = encrypt_aes_rounds(&names_buf, key, 16);
+            }
+        }
 
         out.extend_from_slice(&entries_buf);
         out.extend_from_slice(&names_buf);
@@ -450,7 +463,13 @@ impl RpfBuilder {
             match &entry.kind {
                 FlatKind::Binary { .. } | FlatKind::Resource { .. } => {
                     let data = &file_data[file_idx];
-                    out.extend_from_slice(data);
+                    if encrypt {
+                        // Encrypt file data with same key
+                        let encrypted = encrypt_aes_rounds(data, iv_key.unwrap(), 16);
+                        out.extend_from_slice(&encrypted);
+                    } else {
+                        out.extend_from_slice(data);
+                    }
                     // Pad to sector alignment
                     let padded = align_up(out.len(), sector_align);
                     out.resize(padded, 0);
