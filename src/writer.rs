@@ -383,7 +383,14 @@ impl RpfBuilder {
         let mut entries_buf = Vec::<u8>::with_capacity(entry_count * 16);
         for (i, entry) in flat.iter().enumerate() {
             let dword0 = if use_hashes {
-                rage_joaat(&entry.name.to_lowercase())
+                // If the filename is already an 8-char hex hash (from a previous extraction),
+                // use it directly instead of re-hashing.
+                let name_lower = entry.name.to_lowercase();
+                if name_lower.len() == 8 && name_lower.chars().all(|c| c.is_ascii_hexdigit()) {
+                    u32::from_str_radix(&name_lower, 16).unwrap_or_else(|_| rage_joaat(&name_lower))
+                } else {
+                    rage_joaat(&name_lower)
+                }
             } else {
                 name_offsets[i]
             };
