@@ -359,10 +359,14 @@ impl RpfBuilder {
 
         let header_size = entries_size + names_buf.len();
 
-        // Files start after TOC at 0x800
-        let data_start = align_up(0x800 + header_size, if offset_shift { 8 } else { 4 });
+        // Pad header_size to 2048-byte boundary (GTA IV expects TOC aligned to sectors)
+        let padded_header_size = align_up(header_size, 2048);
 
-        // Assign byte offsets
+        // Files start after TOC at 0x800 + padded header
+        let data_start = 0x800 + padded_header_size;
+
+        // Assign byte offsets (2048-byte sector alignment for V2/V3 audio)
+        let sector_align = if offset_shift { 8 } else { 2048 };
         let mut current = data_start;
         let mut file_idx = 0usize;
         for entry in flat.iter_mut() {
@@ -371,8 +375,7 @@ impl RpfBuilder {
                 | FlatKind::Resource { file_offset, file_size, .. } => {
                     *file_offset = current as u32;
                     *file_size   = file_data[file_idx].len() as u32;
-                    let stride = if offset_shift { align_up(file_data[file_idx].len(), 8) } else { file_data[file_idx].len() };
-                    current += stride;
+                    current += align_up(file_data[file_idx].len(), sector_align);
                     file_idx += 1;
                 }
                 FlatKind::Directory { .. } => {}
@@ -431,7 +434,7 @@ impl RpfBuilder {
         // Header: Magic(4) + HeaderSize(4) + EntryCount(4) + unused(4) + HeaderDecryptionTag(4=0) + FileDecryptionTag(4=0)
         let mut out = Vec::new();
         out.extend_from_slice(&magic.to_le_bytes());
-        out.extend_from_slice(&(header_size as u32).to_le_bytes());
+        out.extend_from_slice(&(padded_header_size as u32).to_le_bytes());
         out.extend_from_slice(&(entry_count as u32).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // unused
         out.extend_from_slice(&0u32.to_le_bytes()); // HeaderDecryptionTag = 0 (unencrypted)
@@ -448,10 +451,9 @@ impl RpfBuilder {
                 FlatKind::Binary { .. } | FlatKind::Resource { .. } => {
                     let data = &file_data[file_idx];
                     out.extend_from_slice(data);
-                    if offset_shift {
-                        let pad = align_up(out.len(), 8) - out.len();
-                        out.resize(out.len() + pad, 0);
-                    }
+                    // Pad to sector alignment
+                    let padded = align_up(out.len(), sector_align);
+                    out.resize(padded, 0);
                     file_idx += 1;
                 }
                 FlatKind::Directory { .. } => {}
