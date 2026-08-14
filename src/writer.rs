@@ -442,7 +442,7 @@ impl RpfBuilder {
         out.extend_from_slice(&(entry_count as u32).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes()); // unused
         out.extend_from_slice(&encryption_tag.to_le_bytes()); // HeaderDecryptionTag
-        out.extend_from_slice(&encryption_tag.to_le_bytes()); // FileDecryptionTag
+        out.extend_from_slice(&0u32.to_le_bytes()); // FileDecryptionTag = 0 (file data stored unencrypted)
         out.resize(0x800, 0);
 
         // Encrypt TOC if AES encryption requested
@@ -463,13 +463,7 @@ impl RpfBuilder {
             match &entry.kind {
                 FlatKind::Binary { .. } | FlatKind::Resource { .. } => {
                     let data = &file_data[file_idx];
-                    if encrypt {
-                        // Encrypt file data with same key
-                        let encrypted = encrypt_aes_rounds(data, iv_key.unwrap(), 16);
-                        out.extend_from_slice(&encrypted);
-                    } else {
-                        out.extend_from_slice(data);
-                    }
+                    out.extend_from_slice(data);
                     // Pad to sector alignment
                     let padded = align_up(out.len(), sector_align);
                     out.resize(padded, 0);

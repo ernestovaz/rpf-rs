@@ -679,9 +679,10 @@ fn parse_rpf0_entries(entries_data: &[u8], names_data: &[u8], count: usize) -> R
 
 fn parse_rpf2_toc(d: &[u8], version: RpfVersion, keys: Option<&GtaKeys>) -> Result<(Vec<RpfEntry>, RpfEncryption)> {
     if d.len() < 24 { bail!("RPF2 header too short"); }
-    let header_size    = u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize;
-    let entry_count    = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
-    let decryption_tag = u32::from_le_bytes(d[16..20].try_into().unwrap());
+    let header_size       = u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize;
+    let entry_count       = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
+    let toc_decrypt_tag   = u32::from_le_bytes(d[16..20].try_into().unwrap());
+    let file_decrypt_tag  = u32::from_le_bytes(d[20..24].try_into().unwrap());
 
     let toc_start    = 0x800;
     let entries_size = entry_count * 16;
@@ -692,15 +693,16 @@ fn parse_rpf2_toc(d: &[u8], version: RpfVersion, keys: Option<&GtaKeys>) -> Resu
     let mut entries_data = d[toc_start..toc_start + entries_size].to_vec();
     let mut names_data   = d[toc_start + entries_size..toc_start + entries_size + names_size].to_vec();
 
-    let encryption = if decryption_tag != 0 {
+    let encryption = if toc_decrypt_tag != 0 {
         // GTA IV encrypted TOC: AES-256 ECB, 16 rounds
         if let Some(k) = keys.and_then(|k| k.iv_aes_key.as_ref()) {
             entries_data = decrypt_aes_rounds(&entries_data, k, 16);
             names_data   = decrypt_aes_rounds(&names_data, k, 16);
         } else {
-            eprintln!("[RPF2] encrypted TOC (tag={:#010x}): provide GTA IV key via --keys", decryption_tag);
+            eprintln!("[RPF2] encrypted TOC (tag={:#010x}): provide GTA IV key via --keys", toc_decrypt_tag);
         }
-        RpfEncryption::Aes
+        // If file_decrypt_tag is 0, file data is stored unencrypted (common for audio RPFs)
+        if file_decrypt_tag != 0 { RpfEncryption::Aes } else { RpfEncryption::None }
     } else {
         RpfEncryption::None
     };
