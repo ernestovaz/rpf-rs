@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use std::{fs, path::Path};
 
-use crate::crypto::{decrypt_aes, decrypt_ng, GtaKeys};
+use crate::crypto::{decrypt_aes, decrypt_aes_rounds, decrypt_ng, GtaKeys};
 
 pub const RPF0_MAGIC: u32 = 0x30465052; // Table Tennis
 pub const RPF2_MAGIC: u32 = 0x32465052; // GTA IV
@@ -158,7 +158,7 @@ impl RpfArchive {
             RpfVersion::V8   => parse_rpf8_toc(d)?,
             RpfVersion::Img2 => parse_img2_toc(d)?,
             RpfVersion::Img3 => parse_img3_toc(d)?,
-            _                => parse_rpf2_toc(d, version)?,
+            _                => parse_rpf2_toc(d, version, keys)?,
         };
 
         let mut archive = Self { name: name.to_string(), start_offset: offset, encryption, entries, version };
@@ -192,6 +192,10 @@ impl RpfArchive {
         entry: &RpfEntry,
         keys: Option<&GtaKeys>,
     ) -> Result<Vec<u8>> {
+        // GTA IV (V2/V3/V4): archive-level AES encryption applies to all file data
+        let iv_archive_encrypted = self.encryption == RpfEncryption::Aes
+            && matches!(self.version, RpfVersion::V2 | RpfVersion::V3 | RpfVersion::V4);
+
         match &entry.kind {
             RpfEntryKind::Directory { .. } => bail!("cannot extract a directory entry"),
 
@@ -206,7 +210,7 @@ impl RpfArchive {
                     .with_context(|| format!("{}: binary file out of bounds", entry.name_lower))?;
                 let mut buf = raw.to_vec();
 
-                if *is_encrypted {
+                if *is_encrypted || iv_archive_encrypted {
                     buf = self.decrypt(&buf, &entry.name, *uncompressed_size, keys)?;
                 }
 
@@ -232,7 +236,7 @@ impl RpfArchive {
                     .with_context(|| format!("{}: resource out of bounds", entry.name_lower))?;
                 let mut body = raw.to_vec();
 
-                if *is_encrypted {
+                if *is_encrypted || iv_archive_encrypted {
                     body = self.decrypt(&body, &entry.name, *file_size, keys)?;
                 }
 
@@ -285,6 +289,9 @@ impl RpfArchive {
         if depth > MAX_DEPTH { return Ok(()); }
 
         let is_aes = self.encryption == RpfEncryption::Aes;
+        // GTA IV: archive-level encryption applies to all file data
+        let iv_archive_encrypted = is_aes
+            && matches!(self.version, RpfVersion::V2 | RpfVersion::V3 | RpfVersion::V4);
 
         for entry in &self.entries {
             if entry.is_directory() { continue; }
@@ -309,13 +316,10 @@ impl RpfArchive {
 
                     let mut buf = data[byte_off..byte_off + size].to_vec();
 
-                    if *is_encrypted {
-                        if let Some(k) = keys {
-                            buf = if is_aes {
-                                decrypt_aes(&buf, &k.aes_key)
-                            } else {
-                                decrypt_ng(&buf, k, &entry.name, *uncompressed_size)
-                            };
+                    if *is_encrypted || iv_archive_encrypted {
+                        match self.decrypt(&buf, &entry.name, *uncompressed_size, keys) {
+                            Ok(d) => buf = d,
+                            Err(_) => { /* skip if no keys */ }
                         }
                     }
 
@@ -361,13 +365,10 @@ impl RpfArchive {
 
                     let mut body = data[body_off..body_off + body_len].to_vec();
 
-                    if *is_encrypted {
-                        if let Some(k) = keys {
-                            body = if is_aes {
-                                decrypt_aes(&body, &k.aes_key)
-                            } else {
-                                decrypt_ng(&body, k, &entry.name, *file_size)
-                            };
+                    if *is_encrypted || iv_archive_encrypted {
+                        match self.decrypt(&body, &entry.name, *file_size, keys) {
+                            Ok(d) => body = d,
+                            Err(_) => { /* skip if no keys */ }
                         }
                     }
 
@@ -433,8 +434,16 @@ impl RpfArchive {
     fn decrypt(&self, data: &[u8], name: &str, length: u32, keys: Option<&GtaKeys>) -> Result<Vec<u8>> {
         match self.encryption {
             RpfEncryption::Aes => {
-                let k = keys.context("AES-encrypted entry requires --keys")?;
-                Ok(decrypt_aes(data, &k.aes_key))
+                // GTA IV (V2/V3): use IV key with 16 rounds
+                if matches!(self.version, RpfVersion::V2 | RpfVersion::V3 | RpfVersion::V4) {
+                    let k = keys.and_then(|k| k.iv_aes_key.as_ref())
+                        .context("AES-encrypted GTA IV entry requires GTA IV key via --keys")?;
+                    Ok(decrypt_aes_rounds(data, k, 16))
+                } else {
+                    // GTA V: use V key with 1 round
+                    let k = keys.context("AES-encrypted entry requires --keys")?;
+                    Ok(decrypt_aes(data, &k.aes_key))
+                }
             }
             RpfEncryption::Ng => {
                 let k = keys.context("NG-encrypted entry requires --keys")?;
@@ -668,7 +677,7 @@ fn parse_rpf0_entries(entries_data: &[u8], names_data: &[u8], count: usize) -> R
 
 // ─── RPF2/3/4 TOC ────────────────────────────────────────────────────────────
 
-fn parse_rpf2_toc(d: &[u8], version: RpfVersion) -> Result<(Vec<RpfEntry>, RpfEncryption)> {
+fn parse_rpf2_toc(d: &[u8], version: RpfVersion, keys: Option<&GtaKeys>) -> Result<(Vec<RpfEntry>, RpfEncryption)> {
     if d.len() < 24 { bail!("RPF2 header too short"); }
     let header_size    = u32::from_le_bytes(d[4..8].try_into().unwrap()) as usize;
     let entry_count    = u32::from_le_bytes(d[8..12].try_into().unwrap()) as usize;
@@ -680,11 +689,17 @@ fn parse_rpf2_toc(d: &[u8], version: RpfVersion) -> Result<(Vec<RpfEntry>, RpfEn
 
     if d.len() < toc_start + entries_size + names_size { bail!("RPF2 TOC truncated"); }
 
-    let entries_data = d[toc_start..toc_start + entries_size].to_vec();
-    let names_data   = d[toc_start + entries_size..toc_start + entries_size + names_size].to_vec();
+    let mut entries_data = d[toc_start..toc_start + entries_size].to_vec();
+    let mut names_data   = d[toc_start + entries_size..toc_start + entries_size + names_size].to_vec();
 
     let encryption = if decryption_tag != 0 {
-        eprintln!("[RPF2] encrypted TOC (tag={:#010x}): GTA IV key not supported", decryption_tag);
+        // GTA IV encrypted TOC: AES-256 ECB, 16 rounds
+        if let Some(k) = keys.and_then(|k| k.iv_aes_key.as_ref()) {
+            entries_data = decrypt_aes_rounds(&entries_data, k, 16);
+            names_data   = decrypt_aes_rounds(&names_data, k, 16);
+        } else {
+            eprintln!("[RPF2] encrypted TOC (tag={:#010x}): provide GTA IV key via --keys", decryption_tag);
+        }
         RpfEncryption::Aes
     } else {
         RpfEncryption::None

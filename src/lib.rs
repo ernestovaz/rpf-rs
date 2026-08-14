@@ -10,6 +10,7 @@ pub use archive::{RpfArchive, RpfEntry, RpfEntryKind, RpfEncryption, RpfFile, Rp
                   RPF0_MAGIC, RPF2_MAGIC, RPF3_MAGIC, RPF4_MAGIC, RPF6_MAGIC,
                   RPF7_MAGIC, RPF8_MAGIC, RSC7_MAGIC, RSC8_MAGIC, IMG2_MAGIC, IMG3_MAGIC};
 pub use crypto::keys::GtaKeys;
+pub use crypto::cipher::decrypt_aes_rounds;
 pub use tree::{DirNode, FileRef, build_directory_tree, list_all_files};
 pub use writer::{RpfBuilder, rage_joaat};
 pub use ytd::{parse_ytd, TextureFormat, YtdTexture};
